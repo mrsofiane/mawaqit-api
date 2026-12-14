@@ -4,3 +4,4 @@ __pycache__
 poetry.lock
 pyproject.toml
 .vscode/
+.DS_Store
