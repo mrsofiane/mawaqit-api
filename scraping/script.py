@@ -54,46 +54,23 @@ def _now_in_timezone(timezone_name):
         tz = ZoneInfo("UTC")
     return datetime.now(tz)
 
+def _calendar_day(confData, date, masjid_id):
+    day = confData["calendar"][date.month - 1].get(str(date.day))
+    if not day or len(day) < 6:
+        raise HTTPException(status_code=502, detail=f"No prayer times for {date:%Y-%m-%d} in {masjid_id} calendar")
+    return models.PrayerTimes(fajr=day[0], sunrise=day[1], dohr=day[2], asr=day[3], maghreb=day[4], icha=day[5]).model_dump()
+
 def get_prayer_times_of_the_day(masjid_id):
     confData = fetch_mawaqit(masjid_id)
-    today = _now_in_timezone(confData.get("timezone"))
-    day = confData["calendar"][today.month - 1].get(str(today.day))
-    if not day or len(day) < 6:
-        raise HTTPException(status_code=502, detail=f"No prayer times for today in {masjid_id} calendar")
-    prayer_time = models.PrayerTimes(fajr=day[0], sunrise=day[1], dohr=day[2], asr=day[3], maghreb=day[4], icha=day[5])
-    prayer_dict = prayer_time.model_dump()
-    return prayer_dict
-
-def get_next_day_prayers(confData):
-    next_month = int((datetime.today() + timedelta(+1)).strftime('%m')) - 1
-    next_day = (datetime.today() + timedelta(+1)).strftime('%-d')
-    calendar = confData["calendar"]
-    monthly_times = calendar[next_month]
-    next_day_times = monthly_times[next_day]
-    return models.PrayerTimes(
-        fajr=next_day_times[0],
-        sunrise=next_day_times[1],
-        dohr=next_day_times[2],
-        asr=next_day_times[3],
-        maghreb=next_day_times[4],
-        icha=next_day_times[5],
-    )
+    return _calendar_day(confData, _now_in_timezone(confData.get("timezone")), masjid_id)
 
 def get_next_prayer_times_of_the_day(masjid_id):
-    now = datetime.now().strftime("%H:%M")
     confData = fetch_mawaqit(masjid_id)
-    times = confData["times"]
-    next_day_prayer_time = get_next_day_prayers(confData)
-    next_day_prayer_time = dict(next_day_prayer_time)
-    sunrise = confData["shuruq"]
-    prayer_time = models.PrayerTimes(fajr=times[0], sunrise=sunrise, dohr=times[1], asr=times[2], maghreb=times[3], icha=times[4])
-    prayer_time = dict(prayer_time)
-    for n, value in prayer_time.items():
-        if value < now:
-            prayer_time[n] = next_day_prayer_time[n]
-        else: value
-    #prayer_dict = prayer_time.model_dump()
-    return prayer_time
+    now = _now_in_timezone(confData.get("timezone"))
+    today = _calendar_day(confData, now, masjid_id)
+    tomorrow = _calendar_day(confData, now + timedelta(days=1), masjid_id)
+    hhmm = now.strftime("%H:%M")
+    return {name: time if time >= hhmm else tomorrow[name] for name, time in today.items()}
 
 def get_calendar(masjid_id):
     confData = fetch_mawaqit(masjid_id)

@@ -167,3 +167,26 @@ def test_now_in_timezone_uses_mosque_timezone():
     assert script._now_in_timezone("Asia/Tokyo").utcoffset() == dt.timedelta(hours=9)
     assert script._now_in_timezone("bad/zone").tzinfo.key == "UTC"
     assert script._now_in_timezone(None).tzinfo.key == "UTC"
+
+
+def test_next_prayer_times_swaps_passed_prayers_for_tomorrow(monkeypatch):
+    """Passed prayers are replaced by tomorrow's, also across the new year"""
+    import datetime as dt
+    import scraping.script as script
+
+    calendar = [{} for _ in range(12)]
+    calendar[11]["31"] = ["07:00", "08:00", "12:00", "14:00", "17:00", "19:00"]
+    calendar[0]["1"] = ["07:01", "08:01", "12:01", "14:01", "17:01", "19:01"]
+    monkeypatch.setattr(script, "fetch_mawaqit", lambda masjid_id: {"calendar": calendar})
+    monkeypatch.setattr(
+        script, "_now_in_timezone",
+        lambda tz: dt.datetime(2026, 12, 31, 13, 0, tzinfo=dt.timezone.utc),
+    )
+    _apply_settings(monkeypatch, enable_auth=False)
+
+    response = client.get(f"{API_ROOT}/x/next-prayer-times")
+    assert response.status_code == 200
+    assert response.json() == {
+        "fajr": "07:01", "sunrise": "08:01", "dohr": "12:01",
+        "asr": "14:00", "maghreb": "17:00", "icha": "19:00",
+    }
