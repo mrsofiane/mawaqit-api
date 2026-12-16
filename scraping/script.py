@@ -7,8 +7,128 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import json
+import logging
 import re
 import models.models as models
+
+import scraping.screen_payload as screen_payload
+from scraping.timezone import resolve_timezone
+
+logger = logging.getLogger("mawaqit.scraping")
+
+REQUEST_TIMEOUT = 30
+# The public mosque page is served to any browser; request it the same way a
+# browser does so we get the exact same page a visitor would see.
+REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "fr,en;q=0.7",
+}
+
+# Base64 payload of a page whose key no longer matches -> try the keys found
+# in the page's own JS bundles before giving up (self-healing against key
+# rotations). Cached for the lifetime of the process.
+_discovered_bundle_key = None
+
+
+def _fetch_page(url: str):
+    return requests.get(url, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+
+
+def _extract_payload_key(html: str, conf_error: "Exception") -> str:
+    """Return a payload key, discovering it from the page bundles if needed."""
+    global _discovered_bundle_key
+    if _discovered_bundle_key:
+        return _discovered_bundle_key
+    try:
+        bundle_urls = screen_payload.extract_bundle_urls(html)
+        for bundle_url in bundle_urls:
+            if not bundle_url.startswith("http"):
+                bundle_url = "https://mawaqit.net" + bundle_url
+            r = requests.get(bundle_url, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+            if r.status_code != 200:
+                continue
+            key = screen_payload.extract_key_from_bundle(r.text)
+            if key:
+                logger.info("screen-payload key discovered in bundle %s", bundle_url)
+                _discovered_bundle_key = key
+                return key
+    except requests.RequestException as exc:
+        logger.warning("could not fetch JS bundles to discover payload key: %s", exc)
+    raise conf_error
+
+
+def _parse_page(masjid_id: str, url: str, html: str) -> dict:
+    """Parse a mosque page into the configuration dict.
+
+    Raises ScreenPayloadNotFound when the page has no screen-payload element so
+    that fetch_mawaqit can fall back to the next candidate URL (historical
+    behaviour), and HTTPException 502 when a found payload cannot be decoded.
+    """
+    legacy_conf = None
+    payload_text = ""
+    try:
+        payload_text = screen_payload.find_screen_payload(html)
+    except screen_payload.ScreenPayloadNotFound:
+        legacy_conf = screen_payload.find_legacy_conf_data(html)
+        if legacy_conf is None:
+            logger.warning("no screen-payload element found on %s for %s", url, masjid_id)
+            raise screen_payload.ScreenPayloadNotFound(f"no payload on {url}")
+
+    if legacy_conf is not None:
+        conf = legacy_conf
+        key_source = "legacy inline confData"
+    else:
+        try:
+            conf = screen_payload.decode_screen_payload(payload_text)
+            key_source = "bundled default key"
+        except screen_payload.ScreenPayloadDecodeError as exc:
+            logger.warning(
+                "screen-payload decode with default key failed for %s: %s; "
+                "trying keys from the page JS bundles", masjid_id, exc,
+            )
+            fallback_error = HTTPException(
+                status_code=502,
+                detail=(
+                    f"Could not decode the configuration payload for {masjid_id}: {exc}"
+                ),
+            )
+            key = _extract_payload_key(html, fallback_error)
+            try:
+                conf = screen_payload.decode_screen_payload(payload_text, key=key)
+                key_source = "key discovered in page bundles"
+            except screen_payload.ScreenPayloadDecodeError as exc2:
+                logger.error("screen-payload decode failed for %s: %s", masjid_id, exc2)
+                raise fallback_error
+
+    page_vars = screen_payload.extract_inline_vars(html)
+    latitude = page_vars.get("latitude")
+    longitude = page_vars.get("longitude")
+    # The new payload no longer carries the fields the old inline confData had.
+    # Re-attach what the page exposes so consumers of the raw payload and of
+    # "next prayer times" keep working.
+    enrichments = {
+        "timezone": resolve_timezone(conf, latitude, longitude),
+        "latitude": latitude,
+        "longitude": longitude,
+        "locale": page_vars.get("locale"),
+        "mosqueId": page_vars.get("mosqueId"),
+        "lastUpdated": page_vars.get("lastUpdated"),
+        "uuid": screen_payload.extract_mosque_uuid(html),
+        "name": screen_payload.extract_mosque_name(html),
+        "slug": masjid_id,
+    }
+    for field, value in enrichments.items():
+        if value is not None and value != "":
+            conf.setdefault(field, value)
+
+    logger.info(
+        "parsed mawaqit page %s for %s (payload %d bytes, %d config fields, key: %s, timezone: %s)",
+        url, masjid_id, len(payload_text or ""), len(conf), key_source, conf.get("timezone"),
+    )
+    return conf
 
 
 def fetch_mawaqit(masjid_id:str):
@@ -25,27 +145,38 @@ def fetch_mawaqit(masjid_id:str):
         if retrieved_data:
             return json.loads(retrieved_data)
 
-    searchString = r'(?:var|let)\s+confData\s*=\s*(.*?);'
     # mawaqit.net has moved confData between these two pages more than once
+    last_response = None
+    payload_missing = []
     for url in (f"https://mawaqit.net/fr/m/{masjid_id}", f"https://mawaqit.net/fr/{masjid_id}"):
-        r = requests.get(url)
+        try:
+            r = _fetch_page(url)
+        except requests.RequestException as exc:
+            logger.error("error fetching %s for %s: %s", url, masjid_id, exc)
+            raise HTTPException(status_code=502, detail=f"something went wrong fetching {url}")
+        last_response = r
         if r.status_code != 200:
             continue
-        mawaqit = re.search(searchString, r.text, re.DOTALL)
-        if not mawaqit:
+        try:
+            conf_data = _parse_page(masjid_id, url, r.text)
+        except screen_payload.ScreenPayloadNotFound:
+            payload_missing.append(url)
             continue
-        conf_data = json.loads(mawaqit.group(1))
         # Store data in Redis if client is initialized
         if redisClient is not None:
             redisClient.set(masjid_id, json.dumps(conf_data), ex=WEEK_IN_SECONDS)
         return conf_data
 
-    if r.status_code == 404:
+    if last_response is not None and last_response.status_code == 404:
         raise HTTPException(status_code=404, detail=f"{masjid_id} not found")
-    if r.status_code == 200:
-        print("Script containing confData not found.")
+    if payload_missing:
+        logger.error(
+            "no configuration payload found on any mawaqit.net page for %s "
+            "(tried: %s)", masjid_id, ", ".join(payload_missing),
+        )
         raise HTTPException(status_code=500, detail=f"Script containing confData not found for {masjid_id}")
-    raise HTTPException(status_code=502, detail=f"something went wrong fetching {url}")
+    status = last_response.status_code if last_response is not None else "no response"
+    raise HTTPException(status_code=502, detail=f"something went wrong fetching {url} (status {status})")
 
 def _now_in_timezone(timezone_name):
     try:
