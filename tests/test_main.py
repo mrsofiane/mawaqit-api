@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from main import app
@@ -100,11 +101,13 @@ def test_get_announcements(monkeypatch):
     assert response.status_code == 200
 
 
-def test_get_services(monkeypatch):
-    """Services endpoint"""
-    _apply_settings(monkeypatch, enable_auth=True, bearer_token="valid-token")
-    response = client.get(f"{API_ROOT}/assalam-argenteuil/services", headers=_auth_header())
-    assert response.status_code == 200
+def test_get_services_unavailable(monkeypatch):
+    """Services are no longer in mawaqit's data: clear 503 instead of a crash"""
+    import scraping.script as script
+    monkeypatch.setattr(script, "fetch_mawaqit", lambda masjid_id: {"calendar": []})
+    _apply_settings(monkeypatch, enable_auth=False)
+    response = client.get(f"{API_ROOT}/x/services")
+    assert response.status_code == 503
 
 
 def test_get_month_calendar_iqama(monkeypatch):
@@ -145,18 +148,87 @@ def test_prayer_times_read_from_calendar_not_stale_times(monkeypatch):
     }
 
 
-def test_fetch_mawaqit_falls_back_to_second_url(monkeypatch):
-    """If the /fr/m/ page has no confData, the /fr/ page is used"""
+TEST_KEY = b"k3Yq9vT2mW8xR4pL7nB1cZ6hJ0sD5fGa"
+
+
+@pytest.fixture(autouse=True)
+def _known_payload_key(monkeypatch):
+    """Tests start with the key already in memory, as after a first successful fetch"""
+    import scraping.script as script
+    monkeypatch.setattr(script, "_payload_key", TEST_KEY)
+    monkeypatch.setattr(script, "_key_lookup_failed_at", None)
+
+
+def _screen_payload(data, key=None):
+    import base64, json, os
+    import scraping.script as script
+    key = key or TEST_KEY
+    salt = os.urandom(16)
+    raw = json.dumps(data).encode()
+    body = bytes(b ^ salt[i % 16] ^ key[i % 32] for i, b in enumerate(raw))
+    return base64.b64encode(salt + body).decode()
+
+
+def test_fetch_mawaqit_decodes_payload_and_falls_back_to_second_url(monkeypatch):
+    """If the /fr/m/ page has no screen-payload, the /fr/ page is decoded, with the timezone from its coordinates"""
     import types
     import scraping.script as script
 
     pages = {
         "https://mawaqit.net/fr/m/x": "<html><script>let other = 1;</script></html>",
-        "https://mawaqit.net/fr/x": '<html><script>let confData = {"name": "X"};</script></html>',
+        "https://mawaqit.net/fr/x": (
+            "<script>let longitude = 139.69\n let latitude = 35.68</script>"
+            f'<script type="application/octet-stream" id="screen-payload">\n{_screen_payload({"name": "X"})}\n</script>'
+        ),
     }
     monkeypatch.setattr(script, "redisClient", None)
-    monkeypatch.setattr(script.requests, "get", lambda url: types.SimpleNamespace(status_code=200, text=pages[url]))
+    monkeypatch.setattr(script.requests, "get", lambda url, **kw: types.SimpleNamespace(status_code=200, text=pages[url]))
+    assert script.fetch_mawaqit("x") == {"name": "X", "timezone": "Asia/Tokyo"}
+
+
+def test_fetch_mawaqit_connection_error_falls_back_then_502(monkeypatch):
+    """A dropped connection tries the other page; if every page fails, a clean 502"""
+    import types
+    import scraping.script as script
+    from fastapi import HTTPException
+
+    page = f'<script id="screen-payload">{_screen_payload({"name": "X"})}</script>'
+
+    def get(url, **kw):
+        if "/fr/m/" in url or fail_all:
+            raise script.requests.ConnectionError("Connection reset by peer")
+        return types.SimpleNamespace(status_code=200, text=page)
+
+    monkeypatch.setattr(script, "redisClient", None)
+    monkeypatch.setattr(script.requests, "get", get)
+    fail_all = False
     assert script.fetch_mawaqit("x") == {"name": "X"}
+    fail_all = True
+    with pytest.raises(HTTPException) as e:
+        script.fetch_mawaqit("x")
+    assert e.value.status_code == 502
+
+
+@pytest.mark.parametrize("key_in_memory", [None, TEST_KEY], ids=["first-call", "key-rotated"])
+def test_fetch_mawaqit_reads_key_from_page_js(monkeypatch, key_in_memory):
+    """The key is read from mawaqit's decoder script on first use, and again when it has changed"""
+    import types
+    import scraping.script as script
+
+    new_key = b"Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp"
+    pages = {
+        "https://mawaqit.net/fr/m/x": (
+            '<script src="/build/other.js"></script><script src="/build/decoder.js"></script>'
+            f'<script id="screen-payload">{_screen_payload({"name": "X"}, new_key)}</script>'
+        ),
+        "https://mawaqit.net/build/other.js": 'var a="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";',
+        "https://mawaqit.net/build/decoder.js": f'var i="{new_key.decode()}";var s=document.getElementById("screen-payload");',
+    }
+    monkeypatch.setattr(script, "redisClient", None)
+    monkeypatch.setattr(script, "_payload_key", key_in_memory)
+    monkeypatch.setattr(script.requests, "get", lambda url, **kw: types.SimpleNamespace(status_code=200, text=pages[url]))
+    assert script.fetch_mawaqit("x") == {"name": "X"}
+    assert script._payload_key == new_key
 
 
 def test_now_in_timezone_uses_mosque_timezone():
@@ -190,3 +262,34 @@ def test_next_prayer_times_swaps_passed_prayers_for_tomorrow(monkeypatch):
         "fajr": "07:01", "sunrise": "08:01", "dohr": "12:01",
         "asr": "14:00", "maghreb": "17:00", "icha": "19:00",
     }
+
+
+def test_fetch_mawaqit_undecodable_payload_502_without_repeated_lookups(monkeypatch):
+    """If no key decodes the payload: 502, and their scripts are not downloaded again right away"""
+    import types
+    import scraping.script as script
+    from fastapi import HTTPException
+
+    unknown_key = b"Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp"
+    pages = {
+        "https://mawaqit.net/fr/m/x": (
+            '<script src="/build/decoder.js"></script>'
+            f'<script id="screen-payload">{_screen_payload({"name": "X"}, unknown_key)}</script>'
+        ),
+        "https://mawaqit.net/build/decoder.js": f'var i="{TEST_KEY.decode()}";var s=document.getElementById("screen-payload");',
+    }
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        return types.SimpleNamespace(status_code=200, text=pages[url])
+
+    monkeypatch.setattr(script, "redisClient", None)
+    monkeypatch.setattr(script, "_payload_key", None)
+    monkeypatch.setattr(script.requests, "get", get)
+    for _ in range(2):
+        with pytest.raises(HTTPException) as e:
+            script.fetch_mawaqit("x")
+        assert e.value.status_code == 502
+    assert calls.count("https://mawaqit.net/build/decoder.js") == 1
+
